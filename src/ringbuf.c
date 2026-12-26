@@ -77,14 +77,25 @@
 
 typedef uint64_t	ringbuf_off_t;
 
+/* Space hot fields apart without changing the allocation alignment. */
+#if defined(RINGBUF_CACHELINE_SIZE) && RINGBUF_CACHELINE_SIZE < 32
+#error "RINGBUF_CACHELINE_SIZE must be at least 32 bytes"
+#endif
+
 struct ringbuf_worker {
 	volatile ringbuf_off_t	seen_off;
 	int			registered;
+#ifdef RINGBUF_CACHELINE_SIZE
+	unsigned char		pad[RINGBUF_CACHELINE_SIZE - (sizeof(ringbuf_off_t) + sizeof(int))];
+#endif
 };
 
 struct ringbuf {
 	/* Ring buffer space. */
 	size_t			space;
+#ifdef RINGBUF_CACHELINE_SIZE
+	unsigned char		pad0[RINGBUF_CACHELINE_SIZE - (sizeof(size_t))];
+#endif
 
 	/*
 	 * The NEXT hand is atomically updated by the producer.
@@ -93,10 +104,16 @@ struct ringbuf {
 	 */
 	volatile ringbuf_off_t	next;
 	ringbuf_off_t		end;
+#ifdef RINGBUF_CACHELINE_SIZE
+	unsigned char		pad1[RINGBUF_CACHELINE_SIZE - (2 * sizeof(ringbuf_off_t))];
+#endif
 
 	/* The following are updated by the consumer. */
 	ringbuf_off_t		written;
 	unsigned		nworkers;
+#ifdef RINGBUF_CACHELINE_SIZE
+	unsigned char		pad2[RINGBUF_CACHELINE_SIZE - (sizeof(ringbuf_off_t) + sizeof(unsigned))];
+#endif
 	ringbuf_worker_t	workers[];
 };
 

@@ -266,6 +266,50 @@ test_random(void)
 	free(r);
 }
 
+static void
+test_unregistered_workers(void)
+{
+	const unsigned nw = 8;
+	size_t sz = 0, wsz = 0;
+	ringbuf_t *r;
+	ringbuf_worker_t *w3, *w6;
+	size_t len, woff;
+	ssize_t off;
+
+	ringbuf_get_sizes(nw, &sz, &wsz);
+	assert(sz >= nw * wsz && wsz > 0);
+#ifdef RINGBUF_CACHELINE_SIZE
+	assert(wsz == RINGBUF_CACHELINE_SIZE);
+#endif
+	r = malloc(sz);
+	assert(r != NULL);
+	assert(ringbuf_setup(r, nw, 64) == 0);
+
+	/* Leave workers 0..2, 4..5, 7 unregistered; consumer must not stall. */
+	w3 = ringbuf_register(r, 3);
+	w6 = ringbuf_register(r, 6);
+
+	off = ringbuf_acquire(r, w3, 16);
+	assert(off == 0);
+	off = ringbuf_acquire(r, w6, 20);
+	assert(off == 16);
+
+	assert(ringbuf_consume(r, &woff) == 0);
+	ringbuf_produce(r, w3);
+	len = ringbuf_consume(r, &woff);
+	assert(len == 16 && woff == 0);
+	ringbuf_release(r, len);
+
+	ringbuf_unregister(r, w3);
+	ringbuf_produce(r, w6);
+	len = ringbuf_consume(r, &woff);
+	assert(len == 20 && woff == 16);
+	ringbuf_release(r, len);
+
+	ringbuf_unregister(r, w6);
+	free(r);
+}
+
 int
 main(void)
 {
@@ -273,6 +317,7 @@ main(void)
 	test_wraparound();
 	test_multi();
 	test_overlap();
+	test_unregistered_workers();
 	test_random();
 	puts("ok");
 	return 0;
