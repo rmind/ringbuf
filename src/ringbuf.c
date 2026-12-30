@@ -77,25 +77,22 @@
 
 typedef uint64_t	ringbuf_off_t;
 
-/* Space hot fields apart without changing the allocation alignment. */
-#if defined(RINGBUF_CACHELINE_SIZE) && RINGBUF_CACHELINE_SIZE < 32
-#error "RINGBUF_CACHELINE_SIZE must be at least 32 bytes"
-#endif
-
+/*
+ * Pad the structures without requiring over-aligned storage from callers.
+ */
 struct ringbuf_worker {
 	volatile ringbuf_off_t	seen_off;
 	int			registered;
-#ifdef RINGBUF_CACHELINE_SIZE
-	unsigned char		pad[RINGBUF_CACHELINE_SIZE - (sizeof(ringbuf_off_t) + sizeof(int))];
-#endif
+	unsigned char		pad[CACHE_LINE_SIZE -
+				    sizeof(ringbuf_off_t) - sizeof(int)];
 };
 
 struct ringbuf {
-	/* Ring buffer space. */
+	/* Read-only after setup. */
 	size_t			space;
-#ifdef RINGBUF_CACHELINE_SIZE
-	unsigned char		pad0[RINGBUF_CACHELINE_SIZE - (sizeof(size_t))];
-#endif
+	unsigned		nworkers;
+	unsigned char		pad0[CACHE_LINE_SIZE -
+				    sizeof(size_t) - sizeof(unsigned)];
 
 	/*
 	 * The NEXT hand is atomically updated by the producer.
@@ -104,16 +101,13 @@ struct ringbuf {
 	 */
 	volatile ringbuf_off_t	next;
 	ringbuf_off_t		end;
-#ifdef RINGBUF_CACHELINE_SIZE
-	unsigned char		pad1[RINGBUF_CACHELINE_SIZE - (2 * sizeof(ringbuf_off_t))];
-#endif
+	unsigned char		pad1[CACHE_LINE_SIZE -
+				    2 * sizeof(ringbuf_off_t)];
 
-	/* The following are updated by the consumer. */
+	/* The WRITTEN hand is updated by the consumer. */
 	ringbuf_off_t		written;
-	unsigned		nworkers;
-#ifdef RINGBUF_CACHELINE_SIZE
-	unsigned char		pad2[RINGBUF_CACHELINE_SIZE - (sizeof(ringbuf_off_t) + sizeof(unsigned))];
-#endif
+	unsigned char		pad2[CACHE_LINE_SIZE - sizeof(ringbuf_off_t)];
+
 	ringbuf_worker_t	workers[];
 };
 
@@ -129,8 +123,8 @@ ringbuf_setup(ringbuf_t *rbuf, unsigned nworkers, size_t length)
 	}
 	memset(rbuf, 0, offsetof(ringbuf_t, workers[nworkers]));
 	rbuf->space = length;
-	rbuf->end = RBUF_OFF_MAX;
 	rbuf->nworkers = nworkers;
+	rbuf->end = RBUF_OFF_MAX;
 	return 0;
 }
 

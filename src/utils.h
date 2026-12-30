@@ -37,6 +37,14 @@
 
 #include <assert.h>
 
+#if !defined(CACHE_LINE_SIZE)
+#define	CACHE_LINE_SIZE	64
+#endif
+
+#if CACHE_LINE_SIZE < 32 || (CACHE_LINE_SIZE & (CACHE_LINE_SIZE - 1))
+#error "CACHE_LINE_SIZE must be a power of two and at least 32 bytes"
+#endif
+
 /*
  * A regular assert (debug/diagnostic only).
  */

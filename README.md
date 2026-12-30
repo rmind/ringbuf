@@ -7,19 +7,6 @@ contiguous range operations and which can be conveniently used for message
 passing.  The implementation is written in C11 and distributed under the
 2-clause BSD license.
 
-## Optional padding for multiple producers
-
-Compile `ringbuf.c` with `-DRINGBUF_CACHELINE_SIZE=64` to space the producer
-and consumer offsets and each worker record 64 bytes apart. Use the cache
-line size of the target machine (at least 32 bytes). This can reduce false
-sharing with several active producers. A single producer or a large scan
-of mostly idle workers may be faster with the default compact layout.
-
-Use `ringbuf_get_sizes` from the same build to size the allocation. All
-processes sharing a buffer must use the same layout. On x86-64 the compact
-layout takes 40 bytes plus 16 per worker. The 64-byte option takes 192 bytes
-plus 64 per worker.
-
 ## API
 
 * `int ringbuf_setup(ringbuf_t *rbuf, unsigned nworkers, size_t length)`
@@ -69,6 +56,11 @@ plus 64 per worker.
 
 ## Notes
 
+To reduce _false sharing_, set `CACHE_LINE_SIZE` to the CPU cache-line
+size, e.g. `-DCACHE_LINE_SIZE=128`.  The default is 64 bytes.  The size
+must be a power of two and at least 32 bytes.  Align the ring buffer
+allocation to this boundary to align each worker structure as well.
+
 The consumer will return a contiguous block of ranges produced i.e. the
 `ringbuf_consume` call will not return partial ranges.  If you think of
 produced range as a message, then consumer will return a block of messages,
@@ -81,6 +73,9 @@ It also provides an example how the mechanism can be used for message
 passing.
 
 ## Caveats
+
+The sizes returned by `ringbuf_get_sizes()` may depend on `CACHE_LINE_SIZE`.
+All processes sharing a ring buffer must use the same layout.
 
 This ring buffer implementation always provides a contiguous range of
 space for the producer.  It is achieved by an early wrap-around if the
