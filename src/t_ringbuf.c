@@ -7,19 +7,33 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <assert.h>
 
 #include "ringbuf.h"
+#include "utils.h"
 
 #define	MAX_WORKERS	2
 
-static size_t		ringbuf_obj_size;
+static ringbuf_t *
+alloc_ringbuf(unsigned nworkers)
+{
+	ringbuf_t *r;
+	size_t sz, wsz;
+
+	ringbuf_get_sizes(nworkers, &sz, &wsz);
+	assert(wsz == CACHE_LINE_SIZE);
+	assert(sz == (3 + nworkers) * wsz);
+	r = aligned_alloc(CACHE_LINE_SIZE, sz);
+	assert(r != NULL);
+	return r;
+}
 
 static void
 test_wraparound(void)
 {
 	const size_t n = 1000;
-	ringbuf_t *r = malloc(ringbuf_obj_size);
+	ringbuf_t *r = alloc_ringbuf(MAX_WORKERS);
 	ringbuf_worker_t *w;
 	size_t len, woff;
 	ssize_t off;
@@ -62,7 +76,7 @@ test_wraparound(void)
 static void
 test_multi(void)
 {
-	ringbuf_t *r = malloc(ringbuf_obj_size);
+	ringbuf_t *r = alloc_ringbuf(MAX_WORKERS);
 	ringbuf_worker_t *w;
 	size_t len, woff;
 	ssize_t off;
@@ -132,7 +146,7 @@ test_multi(void)
 static void
 test_overlap(void)
 {
-	ringbuf_t *r = malloc(ringbuf_obj_size);
+	ringbuf_t *r = alloc_ringbuf(MAX_WORKERS);
 	ringbuf_worker_t *w1, *w2;
 	size_t len, woff;
 	ssize_t off;
@@ -205,7 +219,7 @@ test_overlap(void)
 static void
 test_random(void)
 {
-	ringbuf_t *r = malloc(ringbuf_obj_size);
+	ringbuf_t *r = alloc_ringbuf(MAX_WORKERS);
 	ringbuf_worker_t *w1, *w2;
 	ssize_t off1 = -1, off2 = -1;
 	unsigned n = 1000 * 1000 * 50;
@@ -266,13 +280,52 @@ test_random(void)
 	free(r);
 }
 
+static void
+test_unregistered_workers(void)
+{
+	const unsigned nw = 8;
+	ringbuf_t *r = alloc_ringbuf(nw);
+	ringbuf_worker_t *w3, *w6;
+	size_t len, woff;
+	ssize_t off;
+
+	ringbuf_setup(r, nw, 64);
+
+	/* Leave gaps in the list of registered workers. */
+	w3 = ringbuf_register(r, 3);
+	w6 = ringbuf_register(r, 6);
+	assert((uintptr_t)w3 % CACHE_LINE_SIZE == 0);
+	assert((uintptr_t)w6 - (uintptr_t)w3 == 3 * CACHE_LINE_SIZE);
+
+	off = ringbuf_acquire(r, w3, 16);
+	assert(off == 0);
+	off = ringbuf_acquire(r, w6, 20);
+	assert(off == 16);
+
+	len = ringbuf_consume(r, &woff);
+	assert(len == 0);
+	ringbuf_produce(r, w3);
+	len = ringbuf_consume(r, &woff);
+	assert(len == 16 && woff == 0);
+	ringbuf_release(r, len);
+
+	ringbuf_unregister(r, w3);
+	ringbuf_produce(r, w6);
+	len = ringbuf_consume(r, &woff);
+	assert(len == 20 && woff == 16);
+	ringbuf_release(r, len);
+
+	ringbuf_unregister(r, w6);
+	free(r);
+}
+
 int
 main(void)
 {
-	ringbuf_get_sizes(MAX_WORKERS, &ringbuf_obj_size, NULL);
 	test_wraparound();
 	test_multi();
 	test_overlap();
+	test_unregistered_workers();
 	test_random();
 	puts("ok");
 	return 0;

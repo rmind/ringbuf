@@ -56,6 +56,11 @@ passing.  The implementation is written in C11 and distributed under the
 
 ## Notes
 
+To reduce _false sharing_, set `CACHE_LINE_SIZE` to the CPU cache-line
+size, e.g. `-DCACHE_LINE_SIZE=128`.  The default is 64 bytes.  The size
+must be a power of two and at least 32 bytes.  Align the ring buffer
+allocation to this boundary to align each worker structure as well.
+
 The consumer will return a contiguous block of ranges produced i.e. the
 `ringbuf_consume` call will not return partial ranges.  If you think of
 produced range as a message, then consumer will return a block of messages,
@@ -68,6 +73,9 @@ It also provides an example how the mechanism can be used for message
 passing.
 
 ## Caveats
+
+The sizes returned by `ringbuf_get_sizes()` may depend on `CACHE_LINE_SIZE`.
+All processes sharing a ring buffer must use the same layout.
 
 This ring buffer implementation always provides a contiguous range of
 space for the producer.  It is achieved by an early wrap-around if the

@@ -77,14 +77,22 @@
 
 typedef uint64_t	ringbuf_off_t;
 
+/*
+ * Pad the structures without requiring over-aligned storage from callers.
+ */
 struct ringbuf_worker {
 	volatile ringbuf_off_t	seen_off;
 	int			registered;
+	unsigned char		pad[CACHE_LINE_SIZE -
+				    sizeof(ringbuf_off_t) - sizeof(int)];
 };
 
 struct ringbuf {
-	/* Ring buffer space. */
+	/* Read-only after setup. */
 	size_t			space;
+	unsigned		nworkers;
+	unsigned char		pad0[CACHE_LINE_SIZE -
+				    sizeof(size_t) - sizeof(unsigned)];
 
 	/*
 	 * The NEXT hand is atomically updated by the producer.
@@ -93,10 +101,13 @@ struct ringbuf {
 	 */
 	volatile ringbuf_off_t	next;
 	ringbuf_off_t		end;
+	unsigned char		pad1[CACHE_LINE_SIZE -
+				    2 * sizeof(ringbuf_off_t)];
 
-	/* The following are updated by the consumer. */
+	/* The WRITTEN hand is updated by the consumer. */
 	ringbuf_off_t		written;
-	unsigned		nworkers;
+	unsigned char		pad2[CACHE_LINE_SIZE - sizeof(ringbuf_off_t)];
+
 	ringbuf_worker_t	workers[];
 };
 
@@ -112,8 +123,8 @@ ringbuf_setup(ringbuf_t *rbuf, unsigned nworkers, size_t length)
 	}
 	memset(rbuf, 0, offsetof(ringbuf_t, workers[nworkers]));
 	rbuf->space = length;
-	rbuf->end = RBUF_OFF_MAX;
 	rbuf->nworkers = nworkers;
+	rbuf->end = RBUF_OFF_MAX;
 	return 0;
 }
 

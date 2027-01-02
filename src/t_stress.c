@@ -179,7 +179,7 @@ run_test(void *func(void *))
 	 * Create a ring buffer.
 	 */
 	ringbuf_get_sizes(nworkers, &ringbuf_obj_size, NULL);
-	ringbuf = malloc(ringbuf_obj_size);
+	ringbuf = aligned_alloc(CACHE_LINE_SIZE, ringbuf_obj_size);
 	assert(ringbuf != NULL);
 
 	ringbuf_setup(ringbuf, nworkers, RBUF_SIZE);
