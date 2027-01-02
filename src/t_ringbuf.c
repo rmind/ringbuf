@@ -266,6 +266,147 @@ test_random(void)
 	free(r);
 }
 
+static void
+test_worker_scan_boundaries(void)
+{
+	/* Cover quad multiples, tails (1..9), unregistered gaps, and early exit. */
+	const unsigned counts[] = { 1, 3, 4, 5, 7, 8, 9 };
+
+	for (size_t ci = 0; ci < sizeof(counts) / sizeof(counts[0]); ci++) {
+		const unsigned nw = counts[ci];
+		size_t sz = 0;
+		ringbuf_t *r;
+		ringbuf_worker_t *ws[9];
+		size_t len, woff;
+		ssize_t off;
+
+		ringbuf_get_sizes(nw, &sz, NULL);
+		r = malloc(sz);
+		assert(r != NULL);
+		ringbuf_setup(r, nw, 128);
+
+		/* Register only the last slot first; unregistered slots must be inert. */
+		ws[nw - 1] = ringbuf_register(r, nw - 1);
+		assert(ws[nw - 1] != NULL);
+		off = ringbuf_acquire(r, ws[nw - 1], 24);
+		assert(off == 0);
+		len = ringbuf_consume(r, &woff);
+		assert(len == 0);
+		ringbuf_produce(r, ws[nw - 1]);
+		len = ringbuf_consume(r, &woff);
+		assert(len == 24 && woff == 0);
+		ringbuf_release(r, len);
+
+		/* Register remaining slots and test blocker at every position. */
+		for (unsigned i = 0; i + 1 < nw; i++) {
+			ws[i] = ringbuf_register(r, i);
+			assert(ws[i] != NULL);
+		}
+		for (unsigned b = 0; b < nw; b++) {
+			unsigned other = (b + 1) % nw;
+			ssize_t o1, o2;
+
+			o1 = ringbuf_acquire(r, ws[b], 16);
+			assert(o1 >= 0);
+			if (nw > 1) {
+				o2 = ringbuf_acquire(r, ws[other], 16);
+				assert(o2 >= 0);
+				ringbuf_produce(r, ws[other]);
+				/* Blocker at written must yield 0 even with later ready data. */
+				len = ringbuf_consume(r, &woff);
+				assert(len == 0);
+			}
+			ringbuf_produce(r, ws[b]);
+			len = ringbuf_consume(r, &woff);
+			assert(len > 0);
+			ringbuf_release(r, len);
+			/* Drain if wrapped across two contiguous segments. */
+			len = ringbuf_consume(r, &woff);
+			if (len > 0) {
+				ringbuf_release(r, len);
+			}
+			assert(ringbuf_consume(r, &woff) == 0);
+		}
+
+		/*
+		 * Test small non-zero ready delta (1 and 16 bytes ahead of written)
+		 * inside a quad so early exit triggers only at min_delta == 0.
+		 */
+		if (nw >= 4) {
+			ssize_t p0, p1;
+
+			p0 = ringbuf_acquire(r, ws[0], 1);
+			assert(p0 >= 0);
+			p1 = ringbuf_acquire(r, ws[1], 16);
+			assert(p1 >= 0);
+			ringbuf_produce(r, ws[0]);
+			len = ringbuf_consume(r, &woff);
+			assert(len == 1 && woff == (size_t)p0);
+			ringbuf_release(r, len);
+			ringbuf_produce(r, ws[1]);
+			len = ringbuf_consume(r, &woff);
+			assert(len == 16 && woff == (size_t)p1);
+			ringbuf_release(r, len);
+		}
+
+		/*
+		 * Test full-buffer rejection (deferred seen_off store),
+		 * wrap-around with an in-flight wrapped producer, and unregister.
+		 */
+		if (nw >= 4) {
+			ssize_t a0, a1, a2, af;
+
+			/* Advance written to 80, next to 80. */
+			for (;;) {
+				a0 = ringbuf_acquire(r, ws[0], 16);
+				assert(a0 >= 0);
+				ringbuf_produce(r, ws[0]);
+				len = ringbuf_consume(r, &woff);
+				assert(len == 16);
+				ringbuf_release(r, len);
+				if (woff == 64) {
+					break;
+				}
+			}
+			/* Produce 20 bytes at 80..100, then wrap ws[1] to 0..40 (end=100). */
+			a0 = ringbuf_acquire(r, ws[0], 20);
+			assert(a0 == 80);
+			ringbuf_produce(r, ws[0]);
+
+			a1 = ringbuf_acquire(r, ws[1], 40);
+			assert(a1 == 0);
+			/* While ws[1] holds seen_off=100 (end), consumer gets 80..100 only. */
+			len = ringbuf_consume(r, &woff);
+			assert(len == 20 && woff == 80);
+			ringbuf_release(r, len);
+			/* Now written == end == 100, ws[1] still holds seen_off == 100 -> 0! */
+			len = ringbuf_consume(r, &woff);
+			assert(len == 0);
+			/* Full-buffer acquire must fail cleanly without stalling consume. */
+			af = ringbuf_acquire(r, ws[2], 60);
+			assert(af == -1);
+			/* ws[2] acquires after wrap at offset 40 (< written=100). */
+			a2 = ringbuf_acquire(r, ws[2], 20);
+			assert(a2 == 40);
+			ringbuf_produce(r, ws[1]);
+			/* Wrap completes; consumer gets ws[1]'s 40 bytes at 0, blocked at 40. */
+			len = ringbuf_consume(r, &woff);
+			assert(len == 40 && woff == 0);
+			ringbuf_release(r, len);
+			assert(ringbuf_consume(r, &woff) == 0);
+			ringbuf_produce(r, ws[2]);
+			len = ringbuf_consume(r, &woff);
+			assert(len == 20 && woff == 40);
+			ringbuf_release(r, len);
+		}
+
+		for (unsigned i = 0; i < nw; i++) {
+			ringbuf_unregister(r, ws[i]);
+		}
+		free(r);
+	}
+}
+
 int
 main(void)
 {
@@ -273,6 +414,7 @@ main(void)
 	test_wraparound();
 	test_multi();
 	test_overlap();
+	test_worker_scan_boundaries();
 	test_random();
 	puts("ok");
 	return 0;

@@ -114,6 +114,9 @@ ringbuf_setup(ringbuf_t *rbuf, unsigned nworkers, size_t length)
 	rbuf->space = length;
 	rbuf->end = RBUF_OFF_MAX;
 	rbuf->nworkers = nworkers;
+	for (unsigned i = 0; i < nworkers; i++) {
+		rbuf->workers[i].seen_off = RBUF_OFF_MAX;
+	}
 	return 0;
 }
 
@@ -147,6 +150,7 @@ ringbuf_register(ringbuf_t *rbuf, unsigned i)
 void
 ringbuf_unregister(ringbuf_t *rbuf, ringbuf_worker_t *w)
 {
+	atomic_store_explicit(&w->seen_off, RBUF_OFF_MAX, memory_order_release);
 	w->registered = false;
 	(void)rbuf;
 }
@@ -157,13 +161,17 @@ ringbuf_unregister(ringbuf_t *rbuf, ringbuf_worker_t *w)
 static inline ringbuf_off_t
 stable_nextoff(ringbuf_t *rbuf)
 {
-	unsigned count = SPINLOCK_BACKOFF_MIN;
 	ringbuf_off_t next;
-retry:
+
 	next = atomic_load_explicit(&rbuf->next, memory_order_acquire);
-	if (next & WRAP_LOCK_BIT) {
-		SPINLOCK_BACKOFF(count);
-		goto retry;
+	if (__predict_false(next & WRAP_LOCK_BIT)) {
+		unsigned count = SPINLOCK_BACKOFF_MIN;
+
+		do {
+			SPINLOCK_BACKOFF(count);
+			next = atomic_load_explicit(&rbuf->next,
+			    memory_order_acquire);
+		} while (next & WRAP_LOCK_BIT);
 	}
 	ASSERT((next & RBUF_OFF_MASK) < rbuf->space);
 	return next;
@@ -175,13 +183,17 @@ retry:
 static inline ringbuf_off_t
 stable_seenoff(ringbuf_worker_t *w)
 {
-	unsigned count = SPINLOCK_BACKOFF_MIN;
 	ringbuf_off_t seen_off;
-retry:
+
 	seen_off = atomic_load_explicit(&w->seen_off, memory_order_acquire);
-	if (seen_off & WRAP_LOCK_BIT) {
-		SPINLOCK_BACKOFF(count);
-		goto retry;
+	if (__predict_false(seen_off & WRAP_LOCK_BIT)) {
+		unsigned count = SPINLOCK_BACKOFF_MIN;
+
+		do {
+			SPINLOCK_BACKOFF(count);
+			seen_off = atomic_load_explicit(&w->seen_off,
+			    memory_order_acquire);
+		} while (seen_off & WRAP_LOCK_BIT);
 	}
 	return seen_off;
 }
@@ -196,6 +208,7 @@ ssize_t
 ringbuf_acquire(ringbuf_t *rbuf, ringbuf_worker_t *w, size_t len)
 {
 	ringbuf_off_t seen, next, target;
+	bool seen_dirty = false;
 
 	ASSERT(len > 0 && len <= rbuf->space);
 	ASSERT(w->seen_off == RBUF_OFF_MAX);
@@ -204,19 +217,13 @@ ringbuf_acquire(ringbuf_t *rbuf, ringbuf_worker_t *w, size_t len)
 		ringbuf_off_t written;
 
 		/*
-		 * Get the stable 'next' offset.  Save the observed 'next'
-		 * value (i.e. the 'seen' offset), but mark the value as
-		 * unstable (set WRAP_LOCK_BIT).
-		 *
-		 * Note: CAS will issue a memory_order_release for us and
-		 * thus ensures that it reaches global visibility together
-		 * with new 'next'.
+		 * Get the stable 'next' offset and verify space before
+		 * publishing w->seen_off, avoiding redundant stores and
+		 * WRAP_LOCK_BIT stalls when the buffer is full.
 		 */
 		seen = stable_nextoff(rbuf);
 		next = seen & RBUF_OFF_MASK;
 		ASSERT(next < rbuf->space);
-		atomic_store_explicit(&w->seen_off, next | WRAP_LOCK_BIT,
-		    memory_order_relaxed);
 
 		/*
 		 * Compute the target offset.  Key invariant: we cannot
@@ -226,8 +233,10 @@ ringbuf_acquire(ringbuf_t *rbuf, ringbuf_worker_t *w, size_t len)
 		written = rbuf->written;
 		if (__predict_false(next < written && target >= written)) {
 			/* The producer must wait. */
-			atomic_store_explicit(&w->seen_off,
-			    RBUF_OFF_MAX, memory_order_release);
+			if (__predict_false(seen_dirty)) {
+				atomic_store_explicit(&w->seen_off,
+				    RBUF_OFF_MAX, memory_order_release);
+			}
 			return -1;
 		}
 
@@ -246,8 +255,10 @@ ringbuf_acquire(ringbuf_t *rbuf, ringbuf_worker_t *w, size_t len)
 			 */
 			target = exceed ? (WRAP_LOCK_BIT | len) : 0;
 			if ((target & RBUF_OFF_MASK) >= written) {
-				atomic_store_explicit(&w->seen_off,
-				    RBUF_OFF_MAX, memory_order_release);
+				if (__predict_false(seen_dirty)) {
+					atomic_store_explicit(&w->seen_off,
+					    RBUF_OFF_MAX, memory_order_release);
+				}
 				return -1;
 			}
 			/* Increment the wrap-around counter. */
@@ -256,16 +267,27 @@ ringbuf_acquire(ringbuf_t *rbuf, ringbuf_worker_t *w, size_t len)
 			/* Preserve the wrap-around counter. */
 			target |= seen & WRAP_COUNTER;
 		}
+
+		/*
+		 * Save the observed 'next' value (i.e. the 'seen' offset),
+		 * marking it unstable with WRAP_LOCK_BIT before the CAS.
+		 *
+		 * Note: CAS will issue a memory_order_release for us and
+		 * thus ensures that it reaches global visibility together
+		 * with new 'next'.
+		 */
+		atomic_store_explicit(&w->seen_off, next | WRAP_LOCK_BIT,
+		    memory_order_relaxed);
+		seen_dirty = true;
 	} while (!atomic_compare_exchange_weak(&rbuf->next, &seen, target));
 
 	/*
 	 * Acquired the range.  Clear WRAP_LOCK_BIT in the 'seen' value
-	 * thus indicating that it is stable now.
+	 * by storing the reserved offset directly.
 	 *
 	 * No need for memory_order_release, since CAS issued a fence.
 	 */
-	atomic_store_explicit(&w->seen_off, w->seen_off & ~WRAP_LOCK_BIT,
-	    memory_order_relaxed);
+	atomic_store_explicit(&w->seen_off, next, memory_order_relaxed);
 
 	/*
 	 * If we set the WRAP_LOCK_BIT in the 'next' (because we exceed
@@ -327,34 +349,65 @@ retry:
 	/*
 	 * Observe the 'ready' offset of each producer.
 	 *
-	 * At this point, some producer might have already triggered the
-	 * wrap-around and some (or all) seen 'ready' values might be in
-	 * the range between 0 and 'written'.  We have to skip them.
+	 * Unregistered and idle workers hold RBUF_OFF_MAX.  Since
+	 * written < RBUF_OFF_MASK and every stable seen_off <= RBUF_OFF_MAX,
+	 * unsigned wrap-around subtraction (seen_off - written) maps any
+	 * wrapped offset (< written) above RBUF_OFF_MAX - written, so a
+	 * single unsigned minimum finds the smallest seen_off >= written.
 	 */
-	ready = RBUF_OFF_MAX;
+	{
+		const unsigned nworkers = rbuf->nworkers;
+		ringbuf_worker_t *w = rbuf->workers;
+		ringbuf_worker_t *wend = w + nworkers;
+		ringbuf_off_t min_delta = RBUF_OFF_MAX - written;
 
-	for (unsigned i = 0; i < rbuf->nworkers; i++) {
-		ringbuf_worker_t *w = &rbuf->workers[i];
-		ringbuf_off_t seen_off;
+		if (nworkers >= 4) {
+			ringbuf_worker_t *wend4 = w + (nworkers & ~3U);
 
-		/*
-		 * Skip if the worker has not registered.
-		 *
-		 * Get a stable 'seen' value.  This is necessary since we
-		 * want to discard the stale 'seen' values.
-		 */
-		if (!atomic_load_explicit(&w->registered, memory_order_relaxed))
-			continue;
-		seen_off = stable_seenoff(w);
+			for (; w < wend4; w += 4) {
+				ringbuf_off_t s0 = atomic_load_explicit(
+				    &w[0].seen_off, memory_order_acquire);
+				ringbuf_off_t s1 = atomic_load_explicit(
+				    &w[1].seen_off, memory_order_acquire);
+				ringbuf_off_t s2 = atomic_load_explicit(
+				    &w[2].seen_off, memory_order_acquire);
+				ringbuf_off_t s3 = atomic_load_explicit(
+				    &w[3].seen_off, memory_order_acquire);
 
-		/*
-		 * Ignore the offsets after the possible wrap-around.
-		 * We are interested in the smallest seen offset that is
-		 * not behind the 'written' offset.
-		 */
-		if (seen_off >= written) {
-			ready = MIN(seen_off, ready);
+				if ((s0 & s1 & s2 & s3) == RBUF_OFF_MAX) {
+					continue;
+				}
+				if (__predict_false(
+				    (s0 | s1 | s2 | s3) & WRAP_LOCK_BIT)) {
+					if (s0 & WRAP_LOCK_BIT)
+						s0 = stable_seenoff(&w[0]);
+					if (s1 & WRAP_LOCK_BIT)
+						s1 = stable_seenoff(&w[1]);
+					if (s2 & WRAP_LOCK_BIT)
+						s2 = stable_seenoff(&w[2]);
+					if (s3 & WRAP_LOCK_BIT)
+						s3 = stable_seenoff(&w[3]);
+				}
+				{
+					const ringbuf_off_t m0 =
+					    MIN(s0 - written, s1 - written);
+					const ringbuf_off_t m1 =
+					    MIN(s2 - written, s3 - written);
+					const ringbuf_off_t m = MIN(m0, m1);
+
+					min_delta = MIN(min_delta, m);
+					if (__predict_false(min_delta == 0)) {
+						*offset = written;
+						return 0;
+					}
+				}
+			}
 		}
+		for (; w < wend; w++) {
+			const ringbuf_off_t d = stable_seenoff(w) - written;
+			min_delta = MIN(min_delta, d);
+		}
+		ready = written + min_delta;
 		ASSERT(ready >= written);
 	}
 
